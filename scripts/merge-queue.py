@@ -80,6 +80,8 @@ type Key = tuple[str, int]
 # A ruleset has to require the status by this name.
 STATUS = "PR / Queue"
 CHECKS_LABEL = "queue: checks"
+# The branches whose pushes start the expensive checks, as queue/<target>/<number>.
+BRANCHES = "queue"
 REVIEW_LABEL = "queue: review"
 SKIP_LABEL = "queue: skip review"
 # The check of CodeRabbit, see https://docs.coderabbit.ai/pr-reviews/status-check. It succeeds when a review has
@@ -450,6 +452,9 @@ def unfinished(pr: PullRequest, required: frozenset[Key]) -> list[Key]:
 def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Step | None:
     """Return the step that gets the required checks done, or None when all but the review have run and passed."""
     if not pr.step or pr.status is None:
+        # The checks of the queue run with the secrets of the repository, so never on the code of a fork.
+        if pr.fork and any(key not in pr.checks for key in required):
+            return Step(Kind.LEAVE, "the queue does not run its checks on the code of a fork, so a maintainer has to open it from a branch")
         return Step(Kind.START_CHECKS, "it is up to date")
     if not (waiting := unfinished(pr, required)):
         return None
@@ -915,11 +920,31 @@ class GitHub:
 
     def start_checks(self, pr: PullRequest) -> None:
         """Start the expensive checks, unless a new pull request already has the label, which has started them."""
-        # Later, one of them is missing in spite of the label, and only adding it starts them.
-        if pr.step or CHECKS_LABEL not in pr.labels:
-            self.remove_labels(pr, CHECKS_LABEL)
+        if CHECKS_LABEL not in pr.labels:
             self.add_label(pr, CHECKS_LABEL)
+        if unfinished(pr, self.required(pr.target) - {REVIEW}):
+            self.start_branch(pr)
+        # The status comes last, so that a run that is interrupted before it starts the checks again.
         self.set_status(pr, "pending", CHECKING)
+
+    @staticmethod
+    def start_branch(pr: PullRequest) -> None:
+        """Push the head to the branch of the queue, which starts the checks. The results count for the commit."""
+        ref = f"refs/heads/{BRANCHES}/{pr.target}/{pr.number}"
+        # GitHub reports no push when the branch has the commit already.
+        if checked_git("ls-remote", "origin", ref).split("\t")[0] == pr.head:
+            checked_git("push", "--quiet", "origin", f":{ref}")
+        checked_git("push", "--quiet", "--force", "origin", f"{pr.head}:{ref}")
+
+    @staticmethod
+    def clean(prs: Iterable[PullRequest]) -> None:
+        """Delete the branches of the queue whose pull request is no longer in it, or has another head."""
+        wanted = {(f"refs/heads/{BRANCHES}/{pr.target}/{pr.number}", pr.head) for pr in prs if pr.queued}
+        for line in checked_git("ls-remote", "origin", f"refs/heads/{BRANCHES}/*").splitlines():
+            head, ref = line.split("\t")
+            if (ref, head) not in wanted:
+                print(f"deleting {ref}")
+                checked_git("push", "--quiet", f"--force-with-lease={ref}:{head}", "origin", f":{ref}")
 
     def start_review(self, pr: PullRequest) -> None:
         """Start the review, unless it already runs."""
@@ -1150,7 +1175,10 @@ def main() -> int:
     # Until the queues are known, one of them may hold a pull request.
     report(waiting=True)
     try:
-        result = advance(GitHub(args.repo, pairs), args.branches, dry_run=args.dry_run, now=datetime.now(UTC))
+        repository = GitHub(args.repo, pairs)
+        result = advance(repository, args.branches, dry_run=args.dry_run, now=datetime.now(UTC))
+        if not args.dry_run:
+            repository.clean(repository.pull_requests())
     except (GitError, QueueError) as error:
         warn(f"❌ {error}")
         return 1
