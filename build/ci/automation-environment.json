@@ -1,0 +1,20 @@
+{
+  "ci-master-paths.yml": [
+    "report"
+  ],
+  "forward-merge-pair.yml": [
+    "publish"
+  ],
+  "forward-merge.yml": [
+    "forward-merge"
+  ],
+  "merge-queue.yml": [
+    "advance"
+  ],
+  "retarget-opened-pr.yml": [
+    "retarget"
+  ],
+  "sync-master-automation.yml": [
+    "sync"
+  ]
+}

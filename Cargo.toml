@@ -1,0 +1,12 @@
+[package]
+name = "hl"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[workspace]
+members = ["."]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"

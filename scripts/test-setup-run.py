@@ -1,0 +1,799 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Checks how the setup script runs a tool without installing it, installs a pinned tool, and how the recipes get uv.
+
+The tools, their runners, uv and cargo are fakes in a temporary directory, which comes first on PATH.
+A fake records how it is called, and a call that ends with `--version`
+checks whether it can run the tool. The cases are:
+
+* a tool runs at its pinned version with the arguments, rather than a copy that is installed, and its own status is
+  passed on, also one that is not 0;
+* a runner that fails its probe, such as `npx` with a Node.js that is too old, is skipped for the next one;
+* markdownlint-cli2 is probed with `--help`, since it takes `--version` for a glob of files to lint;
+* without a runner that works, setup tells how to install the tool and exits with EX_UNAVAILABLE;
+* setup installs a pinned tool that the recipes run by name into the store once, and links it into the tools directory,
+  which the justfile puts first on PATH, so that another version on PATH does not matter;
+* the justfile puts the tools directory of its system and machine first on PATH;
+* setup keeps the tools of the system and machine that a recipe gives it, or, when it runs on its own, of those that
+  `just platform` prints, installing just first when it is not found;
+* when the command first on PATH already has the pinned version, such as one that CI installs, setup installs nothing;
+* when the tool that it installs does not print the pinned version, setup exits with EX_UNAVAILABLE and leaves nothing
+  in the store;
+* setup installs bat with cargo-binstall, not with a package manager, and without asking;
+* when cargo still runs another version of a pinned subcommand after setup installs the pinned one, setup exits with
+  EX_UNAVAILABLE, so that the recipe does not run the other version;
+* without uv but with cargo, the recipes install cargo-binstall with cargo, and then uv with cargo-binstall;
+* the bash recipes that need a tool the recipes do not install, such as Docker, tell how to install it and exit with
+  EX_UNAVAILABLE without it. They do not run on Windows yet, so this case is skipped there.
+
+With `--worktree`, it checks instead that setup in a linked worktree keeps the store in the main worktree, and that a
+checkout without git inside a repository keeps its own, which needs a new git repository. CI runs it for every pull
+request, and `just ci` leaves it out.
+"""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Mapping
+from pathlib import Path
+
+from lib.cmd import UTF8
+from lib.git import isolated_env, run_git
+from lib.versions import tool_version, tool_versions
+
+ROOT = Path(__file__).absolute().parent.parent
+SETUP = ROOT / "contrib" / "bin" / "setup.py"
+WINDOWS = sys.platform == "win32"
+# A system and machine that a recipe may give setup, and another one that a fake just prints.
+GIVEN, ASKED = "given/machine", "asked/machine"
+EX_UNAVAILABLE = 69
+TOMBI = f"tombi=={tool_version('tombi')}"
+MARKDOWNLINT = f"markdownlint-cli2@{tool_version('markdownlint-cli2')}"
+# The first line of the help of the pinned markdownlint-cli2.
+MARKDOWNLINT_HELP = f"markdownlint-cli2 v{tool_version('markdownlint-cli2')} (markdownlint v0.0.0)"
+CLIFF_CRATE = f"git-cliff@{tool_version('git-cliff')}"
+AUDIT_CRATE = f"cargo-audit@{tool_version('cargo-audit')}"
+EDIT_CRATE = f"cargo-edit@{tool_version('cargo-edit')}"
+JUST_CRATE = f"just@{tool_version('just')}"
+BINSTALL_VERSION = tool_version("cargo-binstall")
+BINSTALL_TOOLCHAIN = tool_versions()["cargo-binstall"]["rust-toolchain"]
+
+# A fake command, a Python script that the Python running this test runs. It records its name and its arguments in the
+# file of $CALLS, prints $OUTPUT_<name>, if it is set, and exits with $FAKE_STATUS. A probe, a call that ends with
+# `--version` or `--help`, is not recorded, and fails if the name is in $BROKEN. Otherwise `--version` prints the name
+# and $PRINTED, if it is set, or $PRINTED_<directory> for a fake in that directory, and exits with $VERSION_STATUS, and
+# `--help` prints $HELP and exits with 2, as markdownlint-cli2 does. Fake cargo installs cargo-binstall, uv and just as
+# copies of itself, and, for `binstall --root <dir>`, $FAKE_BIN into the bin directory of <dir>. Fake cargo runs
+# `cargo <name> --version` with cargo-<name> on PATH, if there is one, as cargo does. Fake `gh repo clone` makes a
+# directory with .git, also when it fails, as git does when it is stopped during the checkout.
+FAKE = """
+import os, shutil, subprocess, sys
+from pathlib import Path
+
+me, args = Path(sys.argv[0]), sys.argv[1:]
+if me.stem == "cargo-binstall" and args == ["-V"]:
+    version = os.environ["BINSTALL_VERSION"] if me.parent.name == "bin" else os.environ["PATH_BINSTALL_VERSION"]
+    sys.stdout.buffer.write((version + "\\r\\n").encode())
+    sys.exit(int(me.parent.name != "bin" and "cargo-binstall" in os.environ.get("BROKEN", "").split()))
+if me.stem == "cargo" and len(args) == 2 and args[1] == "--version" and (sub := shutil.which(f"cargo-{args[0]}")):
+    sys.exit(subprocess.run([sub, *args], check=False).returncode)
+if me.stem == "termframe" and args[:2] != ["--config", "-"]:
+    sys.exit("termframe would load " + os.environ["TERMFRAME_CONFIG"])
+if me.stem == "termframe" and args[-1:] != ["--version"] and me.parent.name != "bin":
+    sys.exit("the unpinned termframe was used to render")
+if args and args[-1] in ("--version", "--help"):
+    if me.name in os.environ.get("BROKEN", "").split():
+        sys.exit(1)
+    if args[-1] == "--help":
+        print(os.environ.get("HELP", ""))
+        sys.exit(2)
+    if "PRINTED" in os.environ:
+        print(me.stem, os.environ.get(f"PRINTED_{me.parent.name}", os.environ["PRINTED"]))
+    sys.exit(int(os.environ.get("VERSION_STATUS", "0")))
+with open(os.environ["CALLS"], "a", encoding="utf-8") as calls:
+    calls.write(" ".join([me.name, *args]) + "\\n")
+if me.stem == "rustup" and args[:1] == ["run"] and args[2] == "cargo":
+    me, args = me.with_name("cargo"), args[3:]
+print(os.environ.get(f"OUTPUT_{me.stem}", ""), end="")
+destination = None
+if me.stem == "cargo" and args[:5] == [
+    "install", "cargo-binstall", "--version", os.environ["BINSTALL_VERSION"], "--locked",
+]:
+    destination = Path(args[6]) / "bin" / "cargo-binstall"
+elif me.stem == "cargo-binstall":
+    if me.parent.name != "bin" and (
+        os.environ["PATH_BINSTALL_VERSION"] != os.environ["BINSTALL_VERSION"]
+        or "cargo-binstall" in os.environ.get("BROKEN", "").split()
+    ):
+        sys.exit(1)
+    if args[:1] == ["--root"]:
+        destination = Path(args[1]) / "bin" / os.environ["FAKE_BIN"]
+    elif args[0].startswith("just@"):
+        destination = me.with_name("just")
+elif me.stem == "gh" and args[:2] == ["repo", "clone"]:
+    (Path(args[3]) / ".git").mkdir(parents=True)
+# Each file of the fake, which on Windows has a batch file next to it.
+if destination is not None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(me, destination)
+    if (launcher := me.with_suffix(".cmd")).is_file():
+        shutil.copy2(launcher, destination.with_suffix(".cmd"))
+sys.exit(int(os.environ.get("FAKE_STATUS", "0")))
+"""
+
+
+class Fakes:
+    """A directory of fake commands, which comes first on PATH for the commands under test."""
+
+    def __init__(self, tmp: Path) -> None:
+        """Make the directory in a temporary directory."""
+        self.dir = tmp / "fakes"
+        self.dir.mkdir()
+        self.calls = tmp / "calls"
+        self.binstall_cache = tmp / "bootstrap"
+        self.shell_dir: Path | None = None
+
+    def add(self, name: str) -> None:
+        """Add a fake command that runs under the Python running this test."""
+        path = self.dir / name
+        # The shell quotes the interpreter path. Python reads the launcher as a string literal.
+        launcher = """#!/bin/sh
+''':'
+exec "$FAKE_PYTHON" "$0" "$@"
+':'''
+"""
+        path.write_text(launcher + FAKE, encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+        if WINDOWS:
+            path.with_suffix(".cmd").write_text(f'@"{sys.executable}" "%~dpn0" %*\n', encoding="utf-8")
+
+    def link(self, name: str) -> None:
+        """Make a real command available, keeping sh alongside its runtime on Windows."""
+        real = shutil.which(name)
+        if real is None:
+            sys.exit(f"{name} is not found")
+        path = Path(real)
+        if WINDOWS:
+            shim = path.with_suffix(".shim")
+            if name == "sh" and not shim.is_file():
+                # Git for Windows needs the runtime DLL alongside sh.exe.
+                self.shell_dir = path.parent
+            else:
+                # Scoop shims can move with their sidecars, keeping unrelated shims off PATH.
+                shutil.copy2(path, self.dir / path.name)
+                if shim.is_file():
+                    shutil.copy2(shim, self.dir / shim.name)
+        else:
+            (self.dir / name).symlink_to(path)
+
+    def reset(self) -> None:
+        """Remove the fakes and the record of their calls."""
+        shutil.rmtree(self.dir)
+        self.dir.mkdir()
+        self.calls.unlink(missing_ok=True)
+        shutil.rmtree(self.binstall_cache, ignore_errors=True)
+        self.shell_dir = None
+
+    def recorded(self) -> list[str]:
+        """Return the calls of the fakes, other than `--version`."""
+        return self.calls.read_text(encoding="utf-8").splitlines() if self.calls.exists() else []
+
+    def run(self, *args: str | Path, **env: str) -> subprocess.CompletedProcess[str]:
+        """Run a command with the fakes for PATH and the variables that steer them, capturing its output."""
+        return self.run_in(os.environ, *args, **env)
+
+    def run_in(self, inherited: Mapping[str, str], *args: str | Path, **env: str) -> subprocess.CompletedProcess[str]:
+        """Run a command as `run` does, in an environment that it inherits other than the one of this test."""
+        # The tools directory and the store of the caller, such as the ones that the justfile gives, and the
+        # directory of the gallery are left out.
+        variables = {
+            name: value for name, value in inherited.items() if not name.startswith(("HL_TOOLS_", "HL_EXTRA_"))
+        }
+        variables |= {
+            "PATH": str(self.dir),
+            "CALLS": str(self.calls),
+            "FAKE_PYTHON": Path(sys.executable).as_posix(),
+            "HL_BINSTALL_CACHE": str(self.binstall_cache),
+            "BINSTALL_VERSION": BINSTALL_VERSION,
+            "PATH_BINSTALL_VERSION": BINSTALL_VERSION,
+        } | env
+        if self.shell_dir is not None:
+            variables["PATH"] += os.pathsep + str(self.shell_dir)
+        return subprocess.run(
+            [str(arg) for arg in args],
+            check=False,
+            cwd=ROOT,
+            env=variables,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            **UTF8,
+        )
+
+
+def ignored(directory: Path) -> bool:
+    """Return whether a directory holds a .gitignore that makes git ignore all of it."""
+    ignore = directory / ".gitignore"
+    return ignore.is_file() and ignore.read_text(encoding="utf-8") == "*\n"
+
+
+def setup_run(fakes: Fakes, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+    """Run a tool with the setup script, in the Python that runs this test."""
+    return fakes.run(sys.executable, SETUP, "run", *args, **env)
+
+
+def setup(fakes: Fakes, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+    """Run setups of the setup script, in the Python that runs this test."""
+    return fakes.run(sys.executable, SETUP, *args, **env)
+
+
+def check_bat(fakes: Fakes) -> bool:
+    """Check that setup installs bat with cargo-binstall without asking, even where a package manager is found."""
+    fakes.reset()
+    for command in ("cargo", "cargo-binstall", "brew"):
+        fakes.add(command)
+    proc = setup(fakes, "bat")
+    return check(
+        proc,
+        fakes,
+        "setup installs bat with cargo-binstall without asking, not with a package manager",
+        ok=proc.returncode == 0 and fakes.recorded() == ["cargo-binstall bat --locked --no-confirm"],
+    )
+
+
+def check_binstall_bootstrap(fakes: Fakes) -> bool:
+    """Check that setup builds a missing cargo-binstall with cargo, even where a package manager is found."""
+    fakes.reset()
+    for command in ("cargo", "rustup", "scoop"):
+        fakes.add(command)
+    proc = setup(fakes, "bat", BROKEN="rustup")
+    root = fakes.binstall_cache / BINSTALL_VERSION
+    install = f"rustup run {BINSTALL_TOOLCHAIN} cargo install"
+    ok = check(
+        proc,
+        fakes,
+        "setup builds a missing cargo-binstall with cargo, not with a package manager",
+        ok=proc.returncode == 0
+        and fakes.recorded()
+        == [
+            f"rustup toolchain install {BINSTALL_TOOLCHAIN} --profile minimal",
+            f"{install} cargo-binstall --version {BINSTALL_VERSION} --locked --root {root}",
+            "cargo-binstall bat --locked --no-confirm",
+        ],
+    )
+    fakes.add("cargo-binstall")
+    fakes.calls.unlink()
+    proc = setup(fakes, "bat", PATH_BINSTALL_VERSION="0.0.1")
+    return ok & check(
+        proc,
+        fakes,
+        "setup reuses its cached installer when another version is on PATH",
+        ok=proc.returncode == 0 and fakes.recorded() == ["cargo-binstall bat --locked --no-confirm"],
+    )
+
+
+def check_prerequisite(fakes: Fakes, name: str) -> bool:
+    """Check that setup has no setup for a tool without a cargo package, so it never runs a package manager for it."""
+    fakes.reset()
+    fakes.add("brew")
+    proc = setup(fakes, name)
+    return check(
+        proc,
+        fakes,
+        f"setup has no setup for {name}, a prerequisite, and runs no package manager",
+        ok=proc.returncode == 1 and f"Unknown setup {name}" in proc.stdout and fakes.recorded() == [],
+    )
+
+
+def check_subcommand(fakes: Fakes, tmp: Path, name: str, subcommand: str, crate: str) -> bool:
+    """Check a setup, by its name, that installs a pinned cargo subcommand into the store and links it.
+
+    The tools directory comes first on PATH, as in the recipes, so that cargo runs the linked subcommand rather than
+    another version after it. Without the tools directory on PATH, cargo still runs the other version, and setup
+    stops.
+    """
+    fakes.reset()
+    for command in ("cargo", "cargo-binstall", f"cargo-{subcommand}"):
+        fakes.add(command)
+    version = crate.split("@")[1]
+    store, tools = tmp / name / "store", tmp / name / "tools"
+    env = {
+        "HL_TOOLS_STORE": str(store),
+        "HL_TOOLS_BIN": str(tools),
+        "PATH": os.pathsep.join((str(tools), str(fakes.dir))),
+        "FAKE_BIN": f"cargo-{subcommand}",
+        "PRINTED": version,
+        "PRINTED_fakes": "0.0.1",
+    }
+    proc = setup(fakes, name, **env)
+    calls = fakes.recorded()
+    installed = store / f"cargo-{subcommand}" / version / "bin" / f"cargo-{subcommand}"
+    ok = check(
+        proc,
+        fakes,
+        f"setup installs cargo {subcommand} into the store and links it, whatever version cargo found before",
+        ok=proc.returncode == 0
+        and len(calls) == 1
+        and calls[0].endswith(f" --no-track {crate} --locked --no-confirm")
+        and installed.is_file()
+        and (tools / f"cargo-{subcommand}").samefile(installed),
+    )
+    fakes.calls.unlink(missing_ok=True)
+    hidden = setup(fakes, name, **{**env, "PATH": str(fakes.dir)})
+    return ok & check(
+        hidden,
+        fakes,
+        f"when cargo still runs another version of {subcommand} after linking, setup exits with EX_UNAVAILABLE",
+        ok=hidden.returncode == EX_UNAVAILABLE and not fakes.recorded() and "does not run it" in hidden.stdout,
+    )
+
+
+def check_stored(fakes: Fakes, tmp: Path) -> bool:
+    """Check that setup installs git-cliff into the store once, and links it into the tools directory.
+
+    Another git-cliff, which prints another version, comes first on PATH, and must not matter.
+    """
+    fakes.reset()
+    for command in ("cargo", "cargo-binstall", "git-cliff"):
+        fakes.add(command)
+    store, tools = tmp / "store", tmp / "tools"
+    # The tools directory comes first on PATH, as in the recipes, and the fakes after it print another version than the
+    # one that setup installs.
+    env = {
+        "HL_TOOLS_STORE": str(store),
+        "HL_TOOLS_BIN": str(tools),
+        "PATH": os.pathsep.join((str(tools), str(fakes.dir))),
+        "FAKE_BIN": "git-cliff",
+        "PRINTED_fakes": "0.0.1",
+    }
+    version = tool_version("git-cliff")
+    first = setup(fakes, "git-cliff", PRINTED=version, **env)
+    calls = fakes.recorded()
+    installed = store / "git-cliff" / version / "bin" / "git-cliff"
+    ok = check(
+        first,
+        fakes,
+        "setup installs a pinned tool into the store and links it into the tools directory, whatever is first on PATH",
+        ok=first.returncode == 0
+        and len(calls) == 1
+        and calls[0].startswith(f"cargo-binstall --root {store / 'git-cliff' / '.tmp-'}")
+        and calls[0].endswith(f" --no-track {CLIFF_CRATE} --locked --no-confirm")
+        and installed.is_file()
+        and (tools / "git-cliff").samefile(installed)
+        and ignored(tools)
+        and sorted(p.name for p in store.iterdir()) == [".gitignore", "git-cliff"]
+        and [p.name for p in (store / "git-cliff").iterdir()] == [version],
+    )
+    fakes.calls.unlink()
+    hidden = setup(fakes, "git-cliff", PRINTED=version, **{**env, "PATH": str(fakes.dir)})
+    ok &= check(
+        hidden,
+        fakes,
+        "when another version comes first on PATH after linking, setup exits with EX_UNAVAILABLE",
+        ok=hidden.returncode == EX_UNAVAILABLE and not fakes.recorded() and "does not run it" in hidden.stdout,
+    )
+    again = setup(fakes, "git-cliff", PRINTED=version, **env)
+    ok &= check(
+        again,
+        fakes,
+        "setup does not install a pinned tool again that the store has",
+        ok=again.returncode == 0 and not fakes.recorded(),
+    )
+    # Without the store and the link to it, the command that CI installs, later on PATH, is the one with the version.
+    shutil.rmtree(store)
+    shutil.rmtree(tools)
+    pinned = setup(fakes, "git-cliff", PRINTED=version, **{**env, "PRINTED_fakes": version})
+    ok &= check(
+        pinned,
+        fakes,
+        "when the command first on PATH has the pinned version, setup installs nothing",
+        ok=pinned.returncode == 0 and not fakes.recorded() and not store.exists(),
+    )
+    wrong = setup(fakes, "git-cliff", PRINTED="0.0.0", **env)
+    ok &= check(
+        wrong,
+        fakes,
+        "when the tool it installs prints another version, setup exits with EX_UNAVAILABLE and leaves the store empty",
+        ok=wrong.returncode == EX_UNAVAILABLE
+        and sorted(p.name for p in store.iterdir()) == [".gitignore", "git-cliff"]
+        and not any((store / "git-cliff").iterdir()),
+    )
+    return ok
+
+
+def copy_setup(repo: Path) -> Path:
+    """Copy the setup script and the versions file that it reads into a directory, and return the copied script."""
+    for path in (Path("contrib") / "bin" / "setup.py", Path(".github") / "tool-versions.json"):
+        (repo / path).parent.mkdir(parents=True)
+        shutil.copy2(ROOT / path, repo / path)
+    return repo / "contrib" / "bin" / "setup.py"
+
+
+def check_screenshot(fakes: Fakes, tmp: Path) -> bool:
+    """Check when the screenshot command clones the gallery, and that it renders with termframe as pinned."""
+    fakes.reset()
+    for command in ("cargo-binstall", "gh", "termframe"):
+        fakes.add(command)
+    repo = tmp / "screenshot"
+    script = copy_setup(repo).with_name("screenshot.py")
+    shutil.copy2(ROOT / "contrib" / "bin" / "screenshot.py", script)
+    clone = "gh repo clone pamburus/merge-queue-trial-extra "
+    version = tool_version("termframe")
+    install = f"termframe@{version}"
+    extra = repo / "extra"
+
+    def run(**env: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        fakes.calls.unlink(missing_ok=True)
+        proc = fakes.run(
+            sys.executable,
+            script,
+            "dark",
+            "cafe.log",
+            "hl-dark",
+            HL_TOOLS_PLATFORM=GIVEN,
+            HL_TOOLS_STORE=str(repo / "store"),
+            TERMFRAME_CONFIG=str(repo / "missing.toml"),
+            FAKE_BIN="termframe",
+            PRINTED=version,
+            PRINTED_fakes="0.0.0",
+            **env,
+        )
+        return proc, fakes.recorded()
+
+    def render(message: str, expected: list[str], extra: Path, **env: str) -> bool:
+        proc, calls = run(**env)
+        image = extra / "screenshot" / "hl-dark" / "dark.svg"
+        expected = [*expected, f" -o {image} -- "]
+        ok = (
+            proc.returncode == 0
+            and len(calls) == len(expected)
+            and all(part in call for part, call in zip(expected, calls, strict=True))
+            and calls[-1].startswith("termframe --config - ")
+            and (extra / ".git").is_dir()
+            and (repo / ".tools" / GIVEN / "bin" / "termframe").is_file()
+        )
+        return check(proc, fakes, message, ok=ok)
+
+    proc, calls = run(FAKE_STATUS="1")
+    left = extra.exists() or any(repo.glob("*.tmp"))
+    # A shallow clone could not be pushed to a fork that is behind.
+    partial = len(calls) == 1 and calls[0].startswith(clone) and calls[0].endswith(" -- --quiet --filter=blob:none")
+    named = "cloning hl-extra into \x1b[1mextra\x1b[m\n" in proc.stdout and ".tmp" not in proc.stdout
+    failed = proc.returncode != 0 and partial and named
+    ok = check(proc, fakes, "screenshots leave nothing of a clone that fails", ok=failed and not left)
+    (extra / "screenshot").mkdir(parents=True)
+    proc, calls = run()
+    refused = proc.returncode != 0 and str(extra) in proc.stdout and not calls
+    ok &= check(proc, fakes, "screenshots refuse files that are not a clone of the gallery", ok=refused)
+    (extra / "screenshot").rmdir()
+    ok &= render("screenshots clone the gallery and install the pinned termframe", [clone, install], extra)
+    ok &= render("screenshots use the clone of the gallery that is there", [], extra)
+    other = tmp / "other" / "gallery"
+    message = "screenshots clone the gallery to the directory in HL_EXTRA_DIR"
+    return ok & render(message, [clone], other, HL_EXTRA_DIR=str(other))
+
+
+def check_platform(fakes: Fakes, tmp: Path) -> bool:
+    """Check which system and machine setup keeps the tools of, in a copy of the setup script without git.
+
+    A recipe gives them in HL_TOOLS_PLATFORM. Setup run on its own asks `just platform`, after it installs a fake just
+    with fake cargo, which prints another system and machine. The real just answers too, with a copy of the justfile in
+    a directory without git, and without git on PATH, as in a checkout without git.
+    """
+
+    def stores(repo: Path, platform: str, message: str, expected: list[str], **env: str) -> bool:
+        fakes.reset()
+        for command in ("cargo", "cargo-binstall"):
+            fakes.add(command)
+        script = copy_setup(repo)
+        if repo.name == "real":
+            fakes.link("sh")
+            fakes.link("just")
+            shutil.copy2(ROOT / "justfile", repo)
+        tools = repo / ".tools" / Path(*platform.split("/"))
+        version = tool_version("git-cliff")
+        search = os.pathsep.join((str(tools / "bin"), str(fakes.dir)))
+        proc = fakes.run(sys.executable, script, "git-cliff", PATH=search, PRINTED=version, FAKE_BIN="git-cliff", **env)
+        asked = [call for call in fakes.recorded() if call.startswith(("just", "cargo-binstall just"))]
+        return check(
+            proc,
+            fakes,
+            message,
+            ok=proc.returncode == 0
+            and (tools / "bin" / "git-cliff").is_file()
+            and (tools / "share" / "git-cliff" / version).is_dir()
+            and asked == expected,
+        )
+
+    given, asked, real = (tmp / "platform" / case for case in ("given", "asked", "real"))
+    just = shutil.which("just")
+    if just is None:
+        sys.exit("just is not found")
+    native = subprocess.run([just, "platform"], check=True, cwd=ROOT, stdout=subprocess.PIPE, **UTF8).stdout.strip()
+    return (
+        stores(
+            given,
+            GIVEN,
+            "setup keeps the tools of the system and machine that a recipe gives it",
+            [],
+            HL_TOOLS_PLATFORM=GIVEN,
+            OUTPUT_just=ASKED,
+        )
+        & stores(
+            asked,
+            ASKED,
+            "setup on its own installs just, and keeps the tools of the system and machine that it prints",
+            [
+                f"cargo-binstall {JUST_CRATE} --locked --no-confirm",
+                f"just --justfile {asked / 'justfile'} --set repository-state none platform",
+            ],
+            OUTPUT_just=ASKED,
+        )
+        & stores(
+            real,
+            native,
+            "setup on its own in a checkout without git keeps the tools of the system and machine that just prints",
+            [],
+        )
+    )
+
+
+def check_main_worktree(fakes: Fakes, tmp: Path) -> bool:
+    """Check that a linked worktree keeps the store in the main worktree, and a checkout without git inside it its own.
+
+    The store is `share` of the platform's tools.
+
+    A copy of the setup script runs in a linked worktree of a new repository, with the directory of the real git after
+    the fakes on PATH, since a copy of git does not run on Windows. The main worktree has a carriage return and
+    a newline in its name, which a path may hold everywhere but on Windows. Git runs without the configuration and the
+    variables of the caller, but setup gets the GIT_DIR of another repository, as from a hook of that repository, and
+    the system and machine that a recipe gives it, which it must use.
+    """
+    git = shutil.which("git")
+    if git is None:
+        sys.exit("git is not found")
+    fakes.reset()
+    # A git-cliff at another version comes before the directory of git, which may hold one at the pinned version, such
+    # as one of Homebrew, so that setup installs the pinned one.
+    for command in ("cargo", "cargo-binstall", "git-cliff"):
+        fakes.add(command)
+    origin, linked, other = tmp / ("main" if WINDOWS else "main\r\nworktree"), tmp / "linked", tmp / "other"
+    copy_setup(origin)
+    run_git(origin, "init", "-q")
+    run_git(origin, "add", ".")
+    run_git(origin, "commit", "-q", "-m", "init")
+    run_git(origin, "worktree", "add", "-q", str(linked))
+    other.mkdir()
+    run_git(other, "init", "-q")
+    version = tool_version("git-cliff")
+    given = Path(".tools", *GIVEN.split("/"))
+    link = linked / given / "bin" / "git-cliff"
+    search = os.pathsep.join((str(link.parent), str(fakes.dir), str(Path(git).parent)))
+    script = linked / "contrib" / "bin" / "setup.py"
+    proc = fakes.run_in(
+        isolated_env(),
+        sys.executable,
+        script,
+        "git-cliff",
+        PATH=search,
+        PRINTED=version,
+        PRINTED_fakes="0.0.1",
+        FAKE_BIN="git-cliff",
+        GIT_DIR=str(other / ".git"),
+        GIT_WORK_TREE=str(other),
+        HL_TOOLS_PLATFORM=GIVEN,
+    )
+    share = origin / given / "share"
+    stored = share / "git-cliff" / version / "bin" / "git-cliff"
+    ok = check(
+        proc,
+        fakes,
+        "setup in a linked worktree stores the tool in the share of the main worktree's tools directory and links it",
+        ok=proc.returncode == 0
+        and stored.is_file()
+        and link.is_file()
+        and link.samefile(stored)
+        and ignored(share)
+        and ignored(link.parent)
+        and [p.name for p in (linked / given).iterdir()] == ["bin"]
+        and [p.name for p in other.iterdir()] == [".git"],
+    )
+    # A copy without git inside the main worktree, such as an unpacked source archive.
+    nested = origin / "nested"
+    copy_setup(nested)
+    proc = fakes.run_in(
+        isolated_env(),
+        sys.executable,
+        nested / "contrib" / "bin" / "setup.py",
+        "git-cliff",
+        PATH=os.pathsep.join((str(nested / given / "bin"), str(fakes.dir), str(Path(git).parent))),
+        PRINTED=version,
+        PRINTED_fakes="0.0.1",
+        FAKE_BIN="git-cliff",
+        HL_TOOLS_PLATFORM=GIVEN,
+    )
+    own = nested / given / "share" / "git-cliff" / version / "bin" / "git-cliff"
+    return ok & check(
+        proc,
+        fakes,
+        "setup in a checkout without git inside a repository keeps the store in its own tools directory",
+        ok=proc.returncode == 0 and own.is_file() and [p.name for p in (share / "git-cliff").iterdir()] == [version],
+    )
+
+
+def check_unavailable(fakes: Fakes, just: str) -> bool:
+    """Check the bash recipes that need a tool the recipes do not install, with only bash, git and sh on PATH."""
+    ok = True
+    for recipe in ("mmd2svg", "nix-deps", "nix-check", "nix-dev", "renovate-dry-run"):
+        fakes.reset()
+        for tool in ("bash", "git", "sh"):
+            fakes.link(tool)
+        # A dummy token keeps renovate-dry-run from asking gh for one, which these cases do not have.
+        proc = fakes.run(just, recipe, RENOVATE_TOKEN="unused")  # noqa: S106
+        ok &= check(
+            proc,
+            fakes,
+            f"without the tool it needs, {recipe} tells how to install it and exits with EX_UNAVAILABLE",
+            ok=proc.returncode == EX_UNAVAILABLE and "install" in proc.stdout and not fakes.recorded(),
+        )
+    return ok
+
+
+def check(proc: subprocess.CompletedProcess[str], fakes: Fakes, message: str, *, ok: bool) -> bool:
+    """Report a case, with the status, output and calls of the command if it failed, and return whether it passed."""
+    if ok:
+        print(f"✅ {message}")
+    else:
+        print(
+            f"❌ {message}: status {proc.returncode}, calls {fakes.recorded()}, output:\n{proc.stdout}", file=sys.stderr
+        )
+    return ok
+
+
+def check_uv_bootstrap(fakes: Fakes, just: str) -> bool:
+    """Exercise fresh provisioning and cached reuse before uv is available."""
+    fakes.reset()
+    for tool in ("sh", "git", "jq", "tr"):
+        fakes.link(tool)
+    for tool in ("cargo", "rustup"):
+        fakes.add(tool)
+    proc = fakes.run(just, "check-uv")
+    root = fakes.binstall_cache / BINSTALL_VERSION
+    install = f"rustup run {BINSTALL_TOOLCHAIN} cargo install"
+    ok = check(
+        proc,
+        fakes,
+        "without uv but with cargo, the recipes install cargo-binstall and then uv with it",
+        ok=proc.returncode == 0
+        and fakes.recorded()
+        == [
+            f"{install} cargo-binstall --version {BINSTALL_VERSION} --locked --root {root}",
+            "cargo-binstall uv --no-confirm",
+        ],
+    )
+    shutil.rmtree(fakes.binstall_cache)
+    fakes.calls.unlink()
+    proc = fakes.run(just, "check-uv", BROKEN="rustup")
+    ok &= check(
+        proc,
+        fakes,
+        "the uv bootstrap provisions a missing compiler before installing cargo-binstall",
+        ok=proc.returncode == 0
+        and fakes.recorded()
+        == [
+            f"rustup toolchain install {BINSTALL_TOOLCHAIN} --profile minimal",
+            f"{install} cargo-binstall --version {BINSTALL_VERSION} --locked --root {root}",
+            "cargo-binstall uv --no-confirm",
+        ],
+    )
+    fakes.add("cargo-binstall")
+    fakes.calls.unlink(missing_ok=True)
+    proc = fakes.run(just, "check-uv", PATH_BINSTALL_VERSION="0.0.1")
+    ok &= check(
+        proc,
+        fakes,
+        "the uv bootstrap reuses the cached installer when another version is on PATH",
+        ok=proc.returncode == 0 and fakes.recorded() == ["cargo-binstall uv --no-confirm"],
+    )
+    fakes.calls.unlink()
+    proc = fakes.run(just, "check-uv", BROKEN="cargo-binstall")
+    return ok & check(
+        proc,
+        fakes,
+        "the uv bootstrap rejects a PATH installer whose version probe fails",
+        ok=proc.returncode == 0 and fakes.recorded() == ["cargo-binstall uv --no-confirm"],
+    )
+
+
+def main() -> int:
+    """Run the cases, and fail if any of them fails."""
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--worktree", action="store_true", help="check only the store of a linked worktree")
+    if parser.parse_args().worktree:
+        with tempfile.TemporaryDirectory() as work:
+            return 0 if check_main_worktree(Fakes(Path(work)), Path(work)) else 1
+    ok = True
+    with tempfile.TemporaryDirectory() as work:
+        fakes = Fakes(Path(work))
+
+        fakes.add("tombi")
+        fakes.add("uv")
+        proc = setup_run(fakes, "tombi", "lint", "a.toml", FAKE_STATUS="1")
+        ok &= check(
+            proc,
+            fakes,
+            "a tool runs at its pinned version with the arguments and passes on its status",
+            ok=proc.returncode == 1 and fakes.recorded() == [f"uv tool run {TOMBI} lint a.toml"],
+        )
+
+        fakes.reset()
+        fakes.add("npx")
+        fakes.add("uv")
+        proc = setup_run(fakes, "markdownlint-cli2", "*.md", BROKEN="npx", HELP=MARKDOWNLINT_HELP)
+        ok &= check(
+            proc,
+            fakes,
+            "a runner that fails its probe is skipped for the next one",
+            ok=proc.returncode == 0
+            and fakes.recorded() == [f"uv tool run --from nodejs-wheel npx --yes {MARKDOWNLINT} *.md"],
+        )
+
+        fakes.reset()
+        fakes.add("npx")
+        proc = setup_run(fakes, "markdownlint-cli2", "*.md", VERSION_STATUS="1", HELP=MARKDOWNLINT_HELP)
+        ok &= check(
+            proc,
+            fakes,
+            "markdownlint-cli2 is probed with --help, which lints nothing, unlike --version, which it takes for a glob",
+            ok=proc.returncode == 0 and fakes.recorded() == [f"npx --yes {MARKDOWNLINT} *.md"],
+        )
+
+        fakes.reset()
+        fakes.add("uv")
+        proc = setup_run(fakes, "tombi", "lint", BROKEN="uv")
+        ok &= check(
+            proc,
+            fakes,
+            "without a runner that works, setup tells how to install the tool and exits with EX_UNAVAILABLE",
+            ok=proc.returncode == EX_UNAVAILABLE and not fakes.recorded() and "Please install tombi" in proc.stdout,
+        )
+
+        ok &= check_stored(fakes, Path(work))
+        ok &= check_screenshot(fakes, Path(work))
+        ok &= check_platform(fakes, Path(work))
+        ok &= check_bat(fakes)
+        ok &= check_binstall_bootstrap(fakes)
+        ok &= check_prerequisite(fakes, "jq")
+        ok &= check_prerequisite(fakes, "gh")
+        ok &= check_subcommand(fakes, Path(work), "cargo-edit", "set-version", EDIT_CRATE)
+        ok &= check_subcommand(fakes, Path(work), "audit", "audit", AUDIT_CRATE)
+
+        just = shutil.which("just")
+        if just is None:
+            sys.exit("just is not found")
+        given = subprocess.run([just, "platform"], check=False, cwd=ROOT, stdout=subprocess.PIPE, **UTF8)
+        proc = subprocess.run([just, "--evaluate", "PATH"], check=False, cwd=ROOT, stdout=subprocess.PIPE, **UTF8)
+        first = proc.stdout.split(os.pathsep)[0]
+        ok &= check(
+            proc,
+            fakes,
+            "the justfile gives setup its system and machine, and puts their tools directory first on PATH",
+            ok=given.returncode == 0
+            and given.stdout.strip().count("/") == 1
+            and proc.returncode == 0
+            and Path(first) == ROOT / ".tools" / Path(*given.stdout.strip().split("/")) / "bin",
+        )
+        ok &= check_uv_bootstrap(fakes, just)
+
+        if not WINDOWS:
+            ok &= check_unavailable(fakes, just)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
