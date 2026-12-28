@@ -79,7 +79,6 @@ type Key = tuple[str, int]
 
 # A ruleset has to require the status by this name.
 STATUS = "PR / Queue"
-CHECKS_LABEL = "queue: checks"
 # The branches whose pushes start the expensive checks, as queue/<target>/<number>.
 BRANCHES = "queue"
 # A result of the gate counts only for the acceptance that it was made with.
@@ -422,11 +421,10 @@ def failure_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> St
     if not pr.step or pr.status is None:
         return None
     cancelled = {key: check for key, check in known.items() if check.conclusion == "CANCELLED"}
-    since = max([pr.status.since, *(check.ended for check in cancelled.values())])
-    # The jobs of a newer run start one after another, so the first of them tells that it exists. A cancelled one
-    # does not: when it never ran, its start can be the time of its end, or missing.
-    others = [check for key, check in known.items() if key not in cancelled]
-    if cancelled and not any_started(others, since) and now - since > CANCELLED_LIMIT:
+    # A newer run may still replace a cancelled check while any other runs, and for a while after the last one.
+    running = any(not check.conclusion for check in known.values())
+    since = max([pr.status.since, *(check.ended for check in known.values())])
+    if cancelled and not running and now - since > CANCELLED_LIMIT:
         return Step(Kind.LEAVE, f"these checks were cancelled and not started again: {names(cancelled)}")
     return None
 
@@ -465,8 +463,6 @@ def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Ste
         if pr.fork and any(key not in pr.checks for key in required):
             return Step(Kind.LEAVE, "the queue does not run its checks on the code of a fork, so a maintainer has to open it from a branch")
         return Step(Kind.START_CHECKS, "it is up to date")
-    if GATE in required and GATE not in pr.checks and pr.accepted > pr.status.since:
-        return Step(Kind.START_CHECKS, "the acceptance of a performance regression has changed")
     if not (waiting := unfinished(pr, required)):
         return None
     # Later, the checks have passed on this head once. One that runs again, as some do for every label, does not stop
@@ -757,7 +753,8 @@ class GitHub:
         accepted = max(times, default=LONG_AGO)
         checks = latest(runs)
         if GATE in checks and checks[GATE].started < accepted:
-            del checks[GATE]
+            # The workflow of the label runs the gate again. Until then, it counts as one that runs since the change.
+            checks[GATE] = Check("", accepted)
         return replace(
             with_history(pr, statuses),
             checks=checks,
@@ -869,7 +866,7 @@ class GitHub:
         if not self.unchanged(pr):
             return
         # The labels come back once the updated branch is at the front, so that they start its checks.
-        self.remove_labels(pr, CHECKS_LABEL, REVIEW_LABEL)
+        self.remove_labels(pr, REVIEW_LABEL)
         ref = f"refs/heads/{pr.branch}"
         try:
             checked_git("push", "--quiet", f"--force-with-lease={ref}:{pr.head}", "origin", f"{commit}:{ref}")
@@ -941,8 +938,6 @@ class GitHub:
 
     def start_checks(self, pr: PullRequest) -> None:
         """Start the expensive checks, unless a new pull request already has the label, which has started them."""
-        if CHECKS_LABEL not in pr.labels:
-            self.add_label(pr, CHECKS_LABEL)
         required = self.required(pr.target) - {REVIEW}
         if any(key not in pr.checks or pr.checks[key].conclusion == "CANCELLED" for key in required):
             self.start_branch(pr)
@@ -1028,7 +1023,7 @@ class GitHub:
 
     def take_out(self, pr: PullRequest) -> bool:
         """Remove what keeps a pull request in the queue, and return that it is no longer there."""
-        self.remove_labels(pr, CHECKS_LABEL, REVIEW_LABEL)
+        self.remove_labels(pr, REVIEW_LABEL)
         self.disable_auto_merge(pr)
         return False
 
