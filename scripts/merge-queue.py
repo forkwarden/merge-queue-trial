@@ -82,6 +82,9 @@ STATUS = "PR / Queue"
 CHECKS_LABEL = "queue: checks"
 # The branches whose pushes start the expensive checks, as queue/<target>/<number>.
 BRANCHES = "queue"
+# A result of the gate counts only for the acceptance that it was made with.
+GATE: Key = ("Performance / Gate", 15368)
+ACCEPTANCE_LABEL = "perf-regression-accepted"
 REVIEW_LABEL = "queue: review"
 SKIP_LABEL = "queue: skip review"
 # The check of CodeRabbit, see https://docs.coderabbit.ai/pr-reviews/status-check. It succeeds when a review has
@@ -185,9 +188,13 @@ LABELED = """
 query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      timelineItems(itemTypes: LABELED_EVENT, first: 100, after: $endCursor) {
+      timelineItems(itemTypes: [LABELED_EVENT, UNLABELED_EVENT], first: 100, after: $endCursor) {
         pageInfo { hasNextPage endCursor }
-        nodes { ... on LabeledEvent { label { name } actor { __typename login } } }
+        nodes {
+          __typename
+          ... on LabeledEvent { createdAt label { name } actor { __typename login } }
+          ... on UnlabeledEvent { createdAt label { name } actor { __typename login } }
+        }
       }
     }
   }
@@ -252,6 +259,8 @@ class PullRequest:
     """When the queue asked for a review of the head, in order."""
     notified: bool = False
     """Whether a person knows that the review is late."""
+    accepted: datetime = LONG_AGO
+    """When the label that accepts a performance regression was last added or removed."""
 
     @property
     def step(self) -> str:
@@ -456,6 +465,8 @@ def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Ste
         if pr.fork and any(key not in pr.checks for key in required):
             return Step(Kind.LEAVE, "the queue does not run its checks on the code of a fork, so a maintainer has to open it from a branch")
         return Step(Kind.START_CHECKS, "it is up to date")
+    if GATE in required and GATE not in pr.checks and pr.accepted > pr.status.since:
+        return Step(Kind.START_CHECKS, "the acceptance of a performance regression has changed")
     if not (waiting := unfinished(pr, required)):
         return None
     # Later, the checks have passed on this head once. One that runs again, as some do for every label, does not stop
@@ -740,18 +751,28 @@ class GitHub:
         runs += self.checks_from(statuses)
         pages = self.query(THREADS, "-F", f"number={pr.number}")
         threads = [thread for page in pages for thread in page["pullRequest"]["reviewThreads"]["nodes"]]
-        return replace(
-            with_history(pr, statuses),
-            checks=latest(runs),
-            open_threads=any(not thread["isResolved"] for thread in threads),
-            unreviewed=pr.unreviewed or (SKIP_LABEL in pr.labels and self.may_skip(pr)),
-        )
-
-    def may_skip(self, pr: PullRequest) -> bool:
-        """Tell whether a person who may write to the repository has decided to do without a review."""
         pages = self.query(LABELED, "-F", f"number={pr.number}")
         events = [event for page in pages for event in page["pullRequest"]["timelineItems"]["nodes"]]
-        actors = [event["actor"] or {} for event in events if event["label"]["name"] == SKIP_LABEL]
+        times = [datetime.fromisoformat(e["createdAt"]) for e in events if e["label"]["name"] == ACCEPTANCE_LABEL]
+        accepted = max(times, default=LONG_AGO)
+        checks = latest(runs)
+        if GATE in checks and checks[GATE].started < accepted:
+            del checks[GATE]
+        return replace(
+            with_history(pr, statuses),
+            checks=checks,
+            accepted=accepted,
+            open_threads=any(not thread["isResolved"] for thread in threads),
+            unreviewed=pr.unreviewed or (SKIP_LABEL in pr.labels and self.may_skip(events)),
+        )
+
+    def may_skip(self, events: Iterable[dict[str, Any]]) -> bool:
+        """Tell whether a person who may write to the repository has decided to do without a review."""
+        actors = [
+            event["actor"] or {}
+            for event in events
+            if event["__typename"] == "LabeledEvent" and event["label"]["name"] == SKIP_LABEL
+        ]
         # Also roles without write access can add a label. The app itself must never decide this.
         if not actors or actors[-1].get("__typename") != "User":
             return False
@@ -922,7 +943,8 @@ class GitHub:
         """Start the expensive checks, unless a new pull request already has the label, which has started them."""
         if CHECKS_LABEL not in pr.labels:
             self.add_label(pr, CHECKS_LABEL)
-        if unfinished(pr, self.required(pr.target) - {REVIEW}):
+        required = self.required(pr.target) - {REVIEW}
+        if any(key not in pr.checks or pr.checks[key].conclusion == "CANCELLED" for key in required):
             self.start_branch(pr)
         # The status comes last, so that a run that is interrupted before it starts the checks again.
         self.set_status(pr, "pending", CHECKING)
