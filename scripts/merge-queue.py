@@ -79,9 +79,11 @@ type Key = tuple[str, int]
 
 # A ruleset has to require the status by this name.
 STATUS = "PR / Queue"
-CHECKS_LABEL = "queue: checks"
 # The branches whose pushes start the expensive checks, as queue/<target>/<number>.
 BRANCHES = "queue"
+# A result of the gate counts only for the acceptance that it was made with.
+GATE: Key = ("Performance / Gate", 15368)
+ACCEPTANCE_LABEL = "perf-regression-accepted"
 REVIEW_LABEL = "queue: review"
 SKIP_LABEL = "queue: skip review"
 # The check of CodeRabbit, see https://docs.coderabbit.ai/pr-reviews/status-check. It succeeds when a review has
@@ -104,6 +106,7 @@ ACCEPTED = "Checked and reviewed"
 LEFT = "Left the queue, see the comment"
 # Begins the comment about it.
 LEFT_COMMENT = "This pull request left the merge queue"
+UPDATE_ADVICE = "Merge the target branch into the branch of this pull request, solve the problem there, and push."
 
 # How long the checks may take before the pull request gives up its place, and a review before a person is told.
 STEP_LIMIT = timedelta(hours=3)
@@ -185,9 +188,13 @@ LABELED = """
 query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      timelineItems(itemTypes: LABELED_EVENT, first: 100, after: $endCursor) {
+      timelineItems(itemTypes: [LABELED_EVENT, UNLABELED_EVENT], first: 100, after: $endCursor) {
         pageInfo { hasNextPage endCursor }
-        nodes { ... on LabeledEvent { label { name } actor { __typename login } } }
+        nodes {
+          __typename
+          ... on LabeledEvent { createdAt label { name } actor { __typename login } }
+          ... on UnlabeledEvent { createdAt label { name } actor { __typename login } }
+        }
       }
     }
   }
@@ -212,6 +219,8 @@ class Check:
     started: datetime = LONG_AGO
     title: str = ""
     ended: datetime = LONG_AGO
+    url: str = ""
+    """The page of the job, or of the report of another app."""
 
 
 @dataclass(frozen=True)
@@ -252,6 +261,8 @@ class PullRequest:
     """When the queue asked for a review of the head, in order."""
     notified: bool = False
     """Whether a person knows that the review is late."""
+    accepted: datetime = LONG_AGO
+    """When the label that accepts a performance regression was last added or removed."""
 
     @property
     def step(self) -> str:
@@ -298,6 +309,25 @@ class Step:
 
     kind: Kind
     reason: str
+    checks: tuple[tuple[str, str], ...] = ()
+    """The names of the checks that the reason is about, and their pages, which a comment lists."""
+    actions: tuple[str, ...] = ()
+    """What a person can do about it, one of which is enough."""
+
+    def __str__(self) -> str:
+        """Return the reason in one line, for the log."""
+        return f"{self.reason}: {', '.join(name for name, _ in self.checks)}" if self.checks else self.reason
+
+    def comment(self, *last: str) -> str:
+        """Return a comment with a caption, the reason and what to do, which ends with the last steps."""
+        reason = f"{self.reason[0].upper()}{self.reason[1:]}"
+        items = [f"* [{name}]({url})" if url else f"* {name}" for name, url in self.checks]
+        reasons = [f"**{reason}:**", "", *items] if items else [f"**Reason:** {reason}."]
+        first = self.actions or ("Solve the problem above.",)
+        # Several ways to solve it are nested under one step.
+        solve = [f"1. {first[0]}"] if len(first) == 1 else ["1. Do one of these:", *(f"   * {way}" for way in first)]
+        steps = [*solve, *(f"{number}. {step}" for number, step in enumerate(last, 2))]
+        return "\n".join((f"> [!CAUTION]\n> **{LEFT_COMMENT}**", "", *reasons, "", "**What to do:**", "", *steps))
 
 
 class Repository(Protocol):
@@ -340,7 +370,7 @@ def latest(runs: Iterable[dict[str, Any]]) -> dict[Key, Check]:
         # A run that has not started yet is later than all that have.
         started = datetime.fromisoformat(run["started_at"]) if run["started_at"] else NEVER
         ended = datetime.fromisoformat(run["completed_at"]) if run.get("completed_at") else started
-        check = Check(conclusion, started, run["output"]["title"] or "", ended)
+        check = Check(conclusion, started, run["output"]["title"] or "", ended, run.get("html_url") or "")
         if conclusion in NOT_RUN:
             asked = key == REVIEW and not check.title.startswith(NOT_ASKED)
             if asked and (skipped is None or check.started > skipped.started):
@@ -378,6 +408,11 @@ def with_history(pr: PullRequest, statuses: Iterable[dict[str, Any]]) -> PullReq
     return replace(pr, requests=requests, notified=any(step == DELAYED for _, step in steps))
 
 
+def links(pr: PullRequest, keys: Iterable[Key]) -> tuple[tuple[str, str], ...]:
+    """Return the names of checks with their pages, in order."""
+    return tuple(sorted((key[0], pr.checks[key].url if key in pr.checks else "") for key in keys))
+
+
 def names(keys: Iterable[Key]) -> str:
     """Return the names of checks for a message."""
     return ", ".join(sorted(name for name, _ in keys))
@@ -389,7 +424,7 @@ def next_step(pr: PullRequest, repository: Repository, required: frozenset[Key],
         return Step(Kind.LEAVE, "of a problem that only the log of an earlier run names, which was interrupted")
     branch = branch_step(pr, repository)
     if pr.open_threads and not (branch and branch.kind is Kind.PARK):
-        return Step(Kind.LEAVE, "it has unresolved review threads")
+        return Step(Kind.LEAVE, "it has unresolved review threads", actions=("Resolve the review threads.",))
     return (
         branch
         or failure_step(pr, required - {REVIEW}, now)
@@ -409,16 +444,18 @@ def failure_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> St
     known = {key: pr.checks[key] for key in required & pr.checks.keys()}
     failed = [key for key, check in known.items() if check.conclusion not in PASSED | UNFINISHED]
     if failed:
-        return Step(Kind.LEAVE, f"these checks failed: {names(failed)}")
+        actions = ["Push a fix.", "Rerun the failed jobs, if the failure has nothing to do with the change."]
+        if GATE in failed:
+            actions.append(f"If the slowdown is intended, add the label `{ACCEPTANCE_LABEL}`. It starts the gate again.")
+        return Step(Kind.LEAVE, "these checks failed", links(pr, failed), tuple(actions))
     if not pr.step or pr.status is None:
         return None
     cancelled = {key: check for key, check in known.items() if check.conclusion == "CANCELLED"}
-    since = max([pr.status.since, *(check.ended for check in cancelled.values())])
-    # The jobs of a newer run start one after another, so the first of them tells that it exists. A cancelled one
-    # does not: when it never ran, its start can be the time of its end, or missing.
-    others = [check for key, check in known.items() if key not in cancelled]
-    if cancelled and not any_started(others, since) and now - since > CANCELLED_LIMIT:
-        return Step(Kind.LEAVE, f"these checks were cancelled and not started again: {names(cancelled)}")
+    # A newer run may still replace a cancelled check while any other runs, and for a while after the last one.
+    running = any(not check.conclusion for check in known.values())
+    since = max([pr.status.since, *(check.ended for check in known.values())])
+    if cancelled and not running and now - since > CANCELLED_LIMIT:
+        return Step(Kind.LEAVE, "these checks were cancelled and not started again", links(pr, cancelled), ("Rerun these checks.",))
     return None
 
 
@@ -432,7 +469,7 @@ def branch_step(pr: PullRequest, repository: Repository) -> Step | None:
     try:
         reason = repository.outdated(pr)
     except ContentError as error:
-        return Step(Kind.LEAVE, str(error))
+        return Step(Kind.LEAVE, str(error), actions=(UPDATE_ADVICE,))
     if reason is None:
         return None
     if pr.remade:
@@ -464,7 +501,7 @@ def checks_step(pr: PullRequest, required: frozenset[Key], now: datetime) -> Ste
     again = [max(pr.checks[key].started, pr.checks[key].ended) for key in waiting if key in pr.checks]
     since = [pr.status.since] if checking else [time for time in again if time != NEVER]
     if any(now - time > STEP_LIMIT for time in since):
-        return Step(Kind.LEAVE, f"these checks did not finish in time: {names(waiting)}")
+        return Step(Kind.LEAVE, "these checks did not finish in time", links(pr, waiting), ("Find out why they hang, then rerun them.",))
     if not checking:
         return None
     known = [pr.checks[key] for key in required & pr.checks.keys()]
@@ -499,7 +536,7 @@ def answer_step(pr: PullRequest, review: Check | None, now: datetime) -> Step | 
         return Step(Kind.START_REVIEW, "CodeRabbit has not reviewed it yet")
     if answer and answer.conclusion != "NEUTRAL":
         why = answer.title or answer.conclusion.lower()
-        return Step(Kind.LEAVE, f"CodeRabbit did not review it: {why}. {SKIP_ADVICE}")
+        return Step(Kind.LEAVE, f"CodeRabbit did not review it: {why}", actions=(f"{SKIP_ADVICE}.",))
     late = now - last > REVIEW_RETRY
     if not pr.notified and (now - first > REFUSED_LIMIT or (late and not answer)):
         return late_step(pr, "CodeRabbit refuses to review it" if answer else "CodeRabbit does not answer")
@@ -556,10 +593,9 @@ def rival_step(pr: PullRequest, prs: Iterable[PullRequest], repository: Reposito
         reason = (
             f"#{other.number} has the same commits, and its forward merges bring them to {pr.target}"
             if pr.target in repository.route(other.target)
-            else f"#{other.number} into {other.target} has the same commits, and the queue cannot take both. Close one "
-            "of them, or give it a branch with commits of its own"
+            else f"#{other.number} into {other.target} has the same commits, and the queue cannot take both"
         )
-        return Step(Kind.DROP, reason)
+        return Step(Kind.DROP, reason, actions=("Close one of them.", "Give one of them a branch with commits of its own."))
     return None
 
 
@@ -740,18 +776,29 @@ class GitHub:
         runs += self.checks_from(statuses)
         pages = self.query(THREADS, "-F", f"number={pr.number}")
         threads = [thread for page in pages for thread in page["pullRequest"]["reviewThreads"]["nodes"]]
-        return replace(
-            with_history(pr, statuses),
-            checks=latest(runs),
-            open_threads=any(not thread["isResolved"] for thread in threads),
-            unreviewed=pr.unreviewed or (SKIP_LABEL in pr.labels and self.may_skip(pr)),
-        )
-
-    def may_skip(self, pr: PullRequest) -> bool:
-        """Tell whether a person who may write to the repository has decided to do without a review."""
         pages = self.query(LABELED, "-F", f"number={pr.number}")
         events = [event for page in pages for event in page["pullRequest"]["timelineItems"]["nodes"]]
-        actors = [event["actor"] or {} for event in events if event["label"]["name"] == SKIP_LABEL]
+        times = [datetime.fromisoformat(e["createdAt"]) for e in events if e["label"]["name"] == ACCEPTANCE_LABEL]
+        accepted = max(times, default=LONG_AGO)
+        checks = latest(runs)
+        if GATE in checks and checks[GATE].started < accepted:
+            # The workflow of the label runs the gate again. Until then, it counts as one that runs since the change.
+            checks[GATE] = Check("", accepted)
+        return replace(
+            with_history(pr, statuses),
+            checks=checks,
+            accepted=accepted,
+            open_threads=any(not thread["isResolved"] for thread in threads),
+            unreviewed=pr.unreviewed or (SKIP_LABEL in pr.labels and self.may_skip(events)),
+        )
+
+    def may_skip(self, events: Iterable[dict[str, Any]]) -> bool:
+        """Tell whether a person who may write to the repository has decided to do without a review."""
+        actors = [
+            event["actor"] or {}
+            for event in events
+            if event["__typename"] == "LabeledEvent" and event["label"]["name"] == SKIP_LABEL
+        ]
         # Also roles without write access can add a label. The app itself must never decide this.
         if not actors or actors[-1].get("__typename") != "User":
             return False
@@ -789,6 +836,7 @@ class GitHub:
                 "conclusion": None if status["state"] == "pending" else status["state"],
                 "output": {"title": status["description"]},
                 "started_at": status["created_at"],
+                "html_url": status.get("target_url"),
             }
             for status in statuses
             if status["context"] != STATUS
@@ -848,7 +896,7 @@ class GitHub:
         if not self.unchanged(pr):
             return
         # The labels come back once the updated branch is at the front, so that they start its checks.
-        self.remove_labels(pr, CHECKS_LABEL, REVIEW_LABEL)
+        self.remove_labels(pr, REVIEW_LABEL)
         ref = f"refs/heads/{pr.branch}"
         try:
             checked_git("push", "--quiet", f"--force-with-lease={ref}:{pr.head}", "origin", f"{commit}:{ref}")
@@ -920,9 +968,8 @@ class GitHub:
 
     def start_checks(self, pr: PullRequest) -> None:
         """Start the expensive checks, unless a new pull request already has the label, which has started them."""
-        if CHECKS_LABEL not in pr.labels:
-            self.add_label(pr, CHECKS_LABEL)
-        if unfinished(pr, self.required(pr.target) - {REVIEW}):
+        required = self.required(pr.target) - {REVIEW}
+        if any(key not in pr.checks or pr.checks[key].conclusion == "CANCELLED" for key in required):
             self.start_branch(pr)
         # The status comes last, so that a run that is interrupted before it starts the checks again.
         self.set_status(pr, "pending", CHECKING)
@@ -942,11 +989,11 @@ class GitHub:
         return any(run["status"] != "completed" for page in pages for run in page["check_runs"])
 
     def clean(self, prs: Iterable[PullRequest]) -> None:
-        """Delete the branches of the queue whose pull request is no longer in it, or has another head.
+        """Delete the branches of the queue whose pull request is closed, or has another head.
 
-        A branch stays while its checks run, because some of them, such as CodeQL, fail without it.
+        A branch stays while its checks run or can run again, because some of them, such as CodeQL, fail without it.
         """
-        wanted = {(f"refs/heads/{BRANCHES}/{pr.target}/{pr.number}", pr.head) for pr in prs if pr.queued}
+        wanted = {(f"refs/heads/{BRANCHES}/{pr.target}/{pr.number}", pr.head) for pr in prs}
         for line in checked_git("ls-remote", "origin", f"refs/heads/{BRANCHES}/*").splitlines():
             head, ref = line.split("\t")
             if (ref, head) not in wanted and not self.runs(head):
@@ -978,7 +1025,7 @@ class GitHub:
         if not any((mark or text) in comment["body"] for comment in comments):
             self.write(f"issues/{pr.number}/comments", "-f", f"body={text}")
 
-    def leave(self, pr: PullRequest, reason: str) -> bool:
+    def leave(self, pr: PullRequest, step: Step) -> bool:
         """Take a pull request out of the queue and say why, unless somebody has just changed or merged it.
 
         The status goes first, so that no comment tells of it when the pull request goes on after all. Auto-merge goes
@@ -987,8 +1034,7 @@ class GitHub:
         """
         if not self.unchanged(pr):
             return True
-        advice = "Once that is solved, for example by a new commit or a rerun of the failed check, enable auto-merge"
-        text = f"{LEFT_COMMENT} because {reason}.\n\n{advice} again to put it back."
+        text = step.comment("Enable auto-merge again, which puts this pull request back into the queue.")
         if pr.step == LEFT and pr.status:
             # The run that has set the status knew the reason, so its comment stays the only one.
             self.comment(pr, text, LEFT_COMMENT, pr.status.since)
@@ -997,16 +1043,16 @@ class GitHub:
             self.comment(pr, text)
         return self.take_out(pr)
 
-    def drop(self, pr: PullRequest, reason: str) -> bool:
+    def drop(self, pr: PullRequest, step: Step) -> bool:
         """Take a pull request out as `leave` does, but keep the status, which another one shares."""
         if not self.unchanged(pr):
             return True
-        self.comment(pr, f"{LEFT_COMMENT}: {reason}.")
+        self.comment(pr, step.comment())
         return self.take_out(pr)
 
     def take_out(self, pr: PullRequest) -> bool:
         """Remove what keeps a pull request in the queue, and return that it is no longer there."""
-        self.remove_labels(pr, CHECKS_LABEL, REVIEW_LABEL)
+        self.remove_labels(pr, REVIEW_LABEL)
         self.disable_auto_merge(pr)
         return False
 
@@ -1041,7 +1087,7 @@ class GitHub:
                 try:
                     self.update(pr)
                 except ContentError as error:
-                    return self.leave(pr, str(error))
+                    return self.leave(pr, Step(Kind.LEAVE, str(error), actions=(UPDATE_ADVICE,)))
             case Kind.START_CHECKS:
                 self.start_checks(pr)
             case Kind.START_REVIEW:
@@ -1049,9 +1095,9 @@ class GitHub:
             case Kind.ACCEPT:
                 self.accept(pr)
             case Kind.LEAVE:
-                return self.leave(pr, step.reason)
+                return self.leave(pr, step)
             case Kind.DROP:
-                return self.drop(pr, step.reason)
+                return self.drop(pr, step)
             case Kind.NOTIFY:
                 self.notify(pr, step.reason)
             case Kind.WAIT | Kind.PARK | Kind.HOLD:
@@ -1120,7 +1166,7 @@ def advance(repository: Repository, branches: list[str], *, dry_run: bool, now: 
 
 def attempt(repository: Repository, pr: PullRequest, step: Step, *, dry_run: bool) -> Result:
     """Take a step, unless in a dry run."""
-    print(f"#{pr.number} into {pr.target}: {step.kind.name.lower().replace('_', ' ')}, {step.reason}")
+    print(f"#{pr.number} into {pr.target}: {step.kind.name.lower().replace('_', ' ')}, {step}")
     waiting = step.kind not in {Kind.LEAVE, Kind.DROP}
     if not dry_run:
         try:
