@@ -1,0 +1,89 @@
+name: CI
+# The queue starts the expensive checks of a pull request by a second attempt of this run.
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('Extended checks for #{0} into {1}', github.event.pull_request.number, github.base_ref) || '' }}
+
+on:
+  push:
+    branches: [develop, stable, release/*]
+  pull_request:
+    branches: [master, develop, stable, release/*]
+
+permissions: {}
+
+jobs:
+  test:
+    name: Test
+    if: &due >-
+      !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'master' || github.run_attempt > 1)
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-tests.yml
+
+  msrv:
+    name: MSRV
+    if: *due
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-msrv.yml
+
+  forward-merge:
+    name: Forward merge
+    if: *due
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-forward-merge.yml
+
+  coverage:
+    name: Coverage
+    if: *due
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/ci-coverage.yml
+
+  codeql:
+    name: CodeQL
+    if: *due
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      security-events: write
+      statuses: read
+    uses: ./.github/workflows/code-scanning.yml
+
+  performance:
+    name: Performance
+    if: *due
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-perf-gate.yml
+
+  prepare-release:
+    name: Rehearse
+    if: *due
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-release.yml
+
+  stress:
+    name: Test
+    if: *due
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-stress-test.yml
+
+  rehearse:
+    name: Rehearse
+    needs: prepare-release
+    if: >-
+      (github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && (github.base_ref == 'master' || github.run_attempt > 1))) &&
+      needs.prepare-release.outputs.patch != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      prepared-patch: ${{ needs.prepare-release.outputs.patch }}
